@@ -40,7 +40,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from . import database
+from . import database, owner_device
 from .chatgpt_sources import (
     ACTIVE_CHATGPT_SOURCE_IDS,
     CHATGPT_SOURCE_TITLES,
@@ -937,7 +937,13 @@ def current_user(
         raise HTTPException(status_code=401, detail="Authentication required.")
     try:
         payload = decode_access_token(credentials.credentials)
-        user = database.get_user_by_id(int(payload["sub"]))
+        user_id = int(payload["sub"])
+        if "owner_device" in payload:
+            user, tag = owner_device.resolve(request, settings)
+            if user["id"] != user_id or not secrets.compare_digest(tag, payload["owner_device"]):
+                user = None
+        else:
+            user = database.get_user_by_id(user_id)
     except (ValueError, KeyError, TypeError):
         user = None
     if not user:
@@ -1006,9 +1012,9 @@ def public_user(user: dict) -> dict:
     }
 
 
-def token_response(user: dict) -> dict:
+def token_response(user: dict, *, device_tag: str | None = None) -> dict:
     return {
-        "access_token": create_access_token(user["id"], user["username"]),
+        "access_token": create_access_token(user["id"], user["username"], device_tag=device_tag),
         "token_type": "bearer",
         "user": public_user(user),
     }
@@ -1199,7 +1205,7 @@ def require_admin_dashboard_token(
             status_code=503,
             detail="Admin usage dashboard is not configured.",
         )
-    if not token or not secrets.compare_digest(token, configured_token):
+    if not token or not secrets.compare_digest(token.encode(), configured_token.encode()):
         raise HTTPException(status_code=401, detail="Invalid admin dashboard token.")
 
 
@@ -1233,9 +1239,49 @@ def require_future_radar_sync_token(
         raise HTTPException(status_code=401, detail="Invalid Future Radar sync token.")
 
 
+@app.post("/api/owner/device/bind", status_code=204)
+def bind_owner_device(
+    request: Request, response: Response, user: User,
+    _: Annotated[None, Depends(require_admin_dashboard_token)],
+) -> None:
+    owner_device.require_browser(request)
+    owner_device.bind(response, settings, user["id"])
+
+
+@app.post("/api/owner/device/resume")
+def resume_owner_device(request: Request) -> dict:
+    owner_device.require_browser(request)
+    user, tag = owner_device.resolve(request, settings)
+    request.state.user_id = user["id"]
+    return {**token_response(user, device_tag=tag), "owner_usage": True}
+
+
+@app.post("/api/owner/device/revoke", status_code=204)
+def revoke_owner_device(request: Request, response: Response) -> None:
+    owner_device.require_browser(request)
+    owner_device.revoke(request, response, settings)
+
+
+def require_usage_access(
+    request: Request,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
+) -> None:
+    # Explicit token authentication keeps its existing semantics. Only this
+    # read-only endpoint accepts the alternative cookie + bearer combination.
+    if token is not None or request.headers.get("x-frostfire-device") != "1":
+        require_admin_dashboard_token(token)
+        return
+    owner_device.require_browser(request)
+    user = current_user(request, credentials)
+    owner, _ = owner_device.resolve(request, settings)
+    if user["id"] != owner["id"]:
+        raise HTTPException(403, "Owner account required.")
+
+
 @app.get("/api/admin/usage")
 def admin_usage(
-    _: Annotated[None, Depends(require_admin_dashboard_token)],
+    _: Annotated[None, Depends(require_usage_access)],
     hours: int = Query(default=24, ge=1, le=720),
     bucket_minutes: int = Query(default=60, ge=5, le=1_440),
 ) -> dict:

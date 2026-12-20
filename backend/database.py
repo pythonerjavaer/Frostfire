@@ -411,6 +411,10 @@ def init_db(*, connection_factory: Callable[[], Any] | None = None) -> None:
         _ensure_column(connection, "users", "privacy_accepted_at", "TEXT")
         _ensure_column(connection, "users", "privacy_version", "TEXT")
         _ensure_column(connection, "users", "plan", "TEXT NOT NULL DEFAULT 'free'")
+        # Single-device binding lives on the user row, so replacement is atomic
+        # and deleting an account also removes all of its device credentials.
+        _ensure_column(connection, "users", "owner_device_digest", "TEXT")
+        _ensure_column(connection, "users", "owner_device_expires", "INTEGER")
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_documents_user_workspace "
             "ON documents(user_id, workspace, created_at DESC)"
@@ -641,6 +645,36 @@ def get_user_by_id(user_id: int) -> dict[str, Any] | None:
             (user_id,),
         ).fetchone()
     return dict(row) if row else None
+
+
+def bind_owner_device(user_id: int, digest: str, expires: int) -> bool:
+    with connect() as connection:
+        cursor = connection.execute(
+            """UPDATE users SET owner_device_digest = ?, owner_device_expires = ?
+               WHERE id = ?""",
+            (digest, expires, user_id),
+        )
+    return cursor.rowcount == 1
+
+
+def get_device_user(user_id: int, digest: str, now: int) -> dict[str, Any] | None:
+    with connect() as connection:
+        row = connection.execute(
+            """SELECT id, username, privacy_accepted_at, privacy_version, plan, created_at
+               FROM users WHERE id = ? AND owner_device_digest = ?
+               AND owner_device_expires > ?""",
+            (user_id, digest, now),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def revoke_owner_device(user_id: int, digest: str) -> None:
+    with connect() as connection:
+        connection.execute(
+            """UPDATE users SET owner_device_digest = NULL, owner_device_expires = NULL
+               WHERE id = ? AND owner_device_digest = ?""",
+            (user_id, digest),
+        )
 
 
 def create_space(

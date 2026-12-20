@@ -1,3 +1,4 @@
+import { ownerDeviceClient, OWNER_HINT } from "./owner-device.js";
 import { renderRadarConstellation } from "./radar-constellation.js";
 import { sourceHealthCounts, sourceHealthGroup, sourceHealthStatus, sourceHealthExplanation, filterSourcesByHealth } from "./radar-source-health.js";
 import { initWechatTitleRadar } from "./radar-wechat-titles.js";
@@ -55,6 +56,10 @@ marked.setOptions({ gfm: true, breaks: true });
 
 const configuredApiBase = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
 const API_BASE = configuredApiBase || "/api";
+const ownerDevice = ownerDeviceClient({
+  base: API_BASE, page: window.location, native: Capacitor.isNativePlatform(),
+  store: () => window.localStorage,
+});
 const STORAGE_KEYS = {
   token: "frostfire_token",
   workspace: "frostfire_workspace",
@@ -117,6 +122,8 @@ const storage = {
 const state = {
   token: null,
   user: null,
+  ownerUsage: false,
+  usageRequested: new URLSearchParams(window.location.search).get("admin") === "usage",
   sessionId: null,
   sessions: [],
   documents: [],
@@ -329,6 +336,8 @@ const elements = {
   photonCopy: $("photon-copy"), photonSave: $("photon-save"), photonHistoryList: $("photon-history-list"),
   mobileWorldNavigation: $("mobile-world-navigation"),
   worldMapDialog: $("world-map-dialog"), worldMapCurrent: $("world-map-current"),
+  deviceOption: $("owner-device-option"), trustDevice: $("owner-device-trust"),
+  deviceSignin: $("owner-device-signin"),
   adminUsageLauncher: $("admin-usage-launcher"), adminUsageDialog: $("admin-usage-dialog"),
   adminUsageAuth: $("admin-usage-auth"), adminUsageToken: $("admin-usage-token"),
   adminUsageConnect: $("admin-usage-connect"), adminUsageError: $("admin-usage-error"),
@@ -780,6 +789,8 @@ async function authenticate(event) {
         privacy_accepted: state.authMode === "register" && elements.privacyAccepted.checked,
       }),
     });
+    // A manual sign-in must never inherit an older device's admin access.
+    if (ownerDevice.hint() === "trusted") await cancelDeviceAccess();
     state.token = result.access_token;
     state.user = result.user;
     await storage.set(STORAGE_KEYS.token, state.token);
@@ -831,6 +842,7 @@ async function enterApp() {
   // Open synchronously before any network/storage await so no workspace can
   // flash before the map. Product navigation only happens after a user click.
   openWorldMap();
+  if (state.usageRequested && state.user.privacy_accepted) openAdminUsage();
   await clearStartupRestores;
   await loadWorkspaces();
   await Promise.all([loadSessions(), loadDocuments(), loadHomeRecruitmentAlerts()]);
@@ -991,6 +1003,14 @@ function endFutureRadarSession(expired = false) {
 async function logout(showMessage = true) {
   state.token = null;
   endFutureRadarSession(!showMessage);
+  const wasTrusted = state.ownerUsage;
+  state.ownerUsage = false;
+  if (elements.adminUsageDialog) {
+    clearUsagePanel();
+    elements.adminUsageDialog.close();
+    elements.adminUsageLauncher.classList.toggle("hidden", !state.usageRequested);
+  }
+  const revoke = wasTrusted ? cancelDeviceAccess() : null;
   await soundscapeEngine.destroy();
   state.music.playing = false;
   state.music.minimized = false;
@@ -1015,7 +1035,8 @@ async function logout(showMessage = true) {
   elements.authView.classList.remove("hidden");
   elements.password.value = "";
   setAuthMode("login");
-  if (showMessage) showToast("已安全退出");
+  if (revoke && !(await revoke)) return;
+  if (showMessage) showToast(wasTrusted ? "已退出并取消此浏览器的信任。" : "已安全退出");
 }
 
 async function loadWorkspaces() {
@@ -5829,6 +5850,41 @@ function updateNetwork() {
 let adminUsageToken = "";
 let adminUsageTimer = null;
 let adminUsageLoading = false;
+let usageGeneration = 0;
+
+async function cancelDeviceAccess() {
+  try {
+    await ownerDevice.revoke();
+    return true;
+  } catch {
+    showToast("服务器尚未确认取消信任。请联网重试，离开设备前请清除此站点的 Cookie。", 10000);
+    return false;
+  }
+}
+
+function retryDeviceRevocation() {
+  if (ownerDevice.hint() === "revoking") void cancelDeviceAccess();
+}
+
+async function resumeOwner(binding = false) {
+  const generation = usageGeneration;
+  const previousToken = state.token;
+  const data = await ownerDevice.resume();
+  if (!data || generation !== usageGeneration || state.token !== previousToken) return false;
+  if (state.user && String(state.user.id) !== String(data.user.id)) {
+    throw new Error("当前账号和受信任的账号不一致。");
+  }
+  // Never replace an ordinary login opened in another tab while we were waiting.
+  if ((await storage.get(STORAGE_KEYS.token) || null) !== previousToken) return false;
+  if (binding) await storage.remove(STORAGE_KEYS.token);
+  if (generation !== usageGeneration || ownerDevice.hint() !== "trusted") return false;
+  // Device sessions stay in memory. Reloads obtain a fresh session via HttpOnly cookie.
+  state.token = data.access_token;
+  state.user = data.user;
+  state.ownerUsage = true;
+  elements.adminUsageLauncher.classList.remove("hidden");
+  return true;
+}
 
 function metricAt(source, paths, fallback = 0) {
   for (const path of paths) {
@@ -5900,7 +5956,8 @@ function renderAdminUsage(data) {
 }
 
 async function refreshAdminUsage() {
-  if (!adminUsageToken || adminUsageLoading) return false;
+  if ((!adminUsageToken && !state.ownerUsage) || adminUsageLoading) return false;
+  const generation = usageGeneration;
   adminUsageLoading = true;
   elements.adminUsageStatus.textContent = "正在同步汇总数据…";
   elements.adminUsageError.textContent = "";
@@ -5908,18 +5965,28 @@ async function refreshAdminUsage() {
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), 12000);
   try {
-    const response = await fetch(`${API_BASE}/admin/usage`, {
-      headers: { "X-Admin-Token": adminUsageToken },
-      signal: controller.signal,
-    });
+    const response = state.ownerUsage
+      ? await ownerDevice.usage(state.token, controller.signal)
+      : await fetch(`${API_BASE}/admin/usage`, {
+          headers: { "X-Admin-Token": adminUsageToken },
+          redirect: "error", cache: "no-store", signal: controller.signal,
+        });
     if (!response.ok) {
       if (response.status === 401 || response.status === 403) throw new Error("管理员 Token 不正确或已失效。");
       throw new Error(`使用数据暂时不可用（HTTP ${response.status}）。`);
     }
-    renderAdminUsage(await response.json());
-    elements.adminUsageStatus.textContent = "实时连接 · 每 10 秒自动刷新";
+    const data = await response.json();
+    if (generation !== usageGeneration) return false;
+    renderAdminUsage(data);
+    elements.adminUsageStatus.textContent = state.ownerUsage ? "已信任此浏览器 · 每 10 秒刷新" : "实时连接 · 每 10 秒自动刷新";
     return true;
   } catch (error) {
+    if (generation !== usageGeneration) return false;
+    if (state.ownerUsage && [401, 403].includes(error.status)) {
+      await logout(false);
+      elements.authError.textContent = "此浏览器的信任已失效，请重新登录。";
+      return false;
+    }
     elements.adminUsageStatus.textContent = "连接中断";
     elements.adminUsageError.textContent = error.name === "AbortError" ? "同步超时，请稍后重试。" : error.message;
     return false;
@@ -5937,7 +6004,7 @@ function stopAdminUsagePolling() {
 
 function startAdminUsagePolling(refreshNow = true) {
   stopAdminUsagePolling();
-  if (!adminUsageToken) return;
+  if (!adminUsageToken && !state.ownerUsage) return;
   if (refreshNow) refreshAdminUsage();
   adminUsageTimer = window.setInterval(() => {
     if (!document.hidden && elements.adminUsageDialog.open) refreshAdminUsage();
@@ -5945,7 +6012,14 @@ function startAdminUsagePolling(refreshNow = true) {
 }
 
 function lockAdminUsage() {
+  if (state.ownerUsage) return logout();
+  clearUsagePanel();
+}
+
+function clearUsagePanel() {
+  usageGeneration++;
   stopAdminUsagePolling();
+  elements.trustDevice.checked = false;
   adminUsageToken = "";
   elements.adminUsageToken.value = "";
   elements.adminUsageContent.classList.add("hidden");
@@ -5958,7 +6032,10 @@ function lockAdminUsage() {
 
 function openAdminUsage() {
   if (!elements.adminUsageDialog.open) elements.adminUsageDialog.showModal();
-  if (adminUsageToken) {
+  elements.deviceOption.classList.toggle("hidden", !ownerDevice.enabled || !state.user);
+  elements.deviceSignin.classList.toggle("hidden", !ownerDevice.enabled || Boolean(state.user));
+  elements.adminUsageLock.textContent = state.ownerUsage ? "锁定并退出" : "锁定";
+  if (adminUsageToken || state.ownerUsage) {
     elements.adminUsageAuth.classList.add("hidden");
     elements.adminUsageContent.classList.remove("hidden");
     startAdminUsagePolling();
@@ -6252,30 +6329,69 @@ document.querySelectorAll("[data-close-concept]").forEach((button) => {
   button.addEventListener("click", () => closeConcept(button.dataset.closeConcept));
 });
 window.addEventListener("online", updateNetwork);
+window.addEventListener("online", retryDeviceRevocation);
+window.addEventListener("storage", event => {
+  if (state.ownerUsage && (event.key === OWNER_HINT || event.key === null)
+      && ownerDevice.hint() !== "trusted") {
+    // Revocation was initiated by another tab. Do not revoke a replacement grant.
+    state.ownerUsage = false;
+    void logout(false);
+  }
+});
 window.addEventListener("offline", updateNetwork);
 window.addEventListener("resize", () => { if (window.innerWidth > 1180) closePanels(); });
 
 elements.adminUsageLauncher.addEventListener("click", openAdminUsage);
 elements.adminUsageClose.addEventListener("click", () => elements.adminUsageDialog.close());
-elements.adminUsageDialog.addEventListener("close", stopAdminUsagePolling);
+elements.adminUsageDialog.addEventListener("close", () => {
+  stopAdminUsagePolling();
+  elements.adminUsageToken.value = "";
+  elements.trustDevice.checked = false;
+});
 elements.adminUsageAuth.addEventListener("submit", async (event) => {
   event.preventDefault();
   const token = elements.adminUsageToken.value.trim();
-  if (!token) return;
-  adminUsageToken = token;
+  if (!token || elements.adminUsageConnect.disabled) return;
+  const trust = elements.trustDevice.checked && ownerDevice.enabled && state.user;
+  const generation = usageGeneration;
+  elements.adminUsageToken.value = "";
   elements.adminUsageConnect.disabled = true;
   elements.adminUsageConnect.querySelector("span").textContent = "正在验证…";
-  const connected = await refreshAdminUsage();
-  elements.adminUsageConnect.disabled = false;
-  elements.adminUsageConnect.querySelector("span").textContent = "连接实时数据";
-  if (!connected) {
-    adminUsageToken = "";
-    return;
+  elements.adminUsageError.textContent = "";
+  try {
+    if (trust) {
+      await ownerDevice.bind(state.token, token);
+      // Confirm that cookies are accepted before dropping the password session.
+      try {
+        if (generation !== usageGeneration || !(await resumeOwner(true))) throw new Error();
+      } catch {
+        await cancelDeviceAccess();
+        throw new Error("此浏览器未完成绑定，请检查 Cookie 设置后重试。");
+      }
+      elements.trustDevice.checked = false;
+      if (elements.adminUsageDialog.open) openAdminUsage();
+      return;
+    }
+    adminUsageToken = token;
+    if (!(await refreshAdminUsage()) || generation !== usageGeneration) {
+      adminUsageToken = "";
+      return;
+    }
+    elements.adminUsageAuth.classList.add("hidden");
+    elements.adminUsageContent.classList.remove("hidden");
+    if (elements.adminUsageDialog.open) startAdminUsagePolling(false);
+  } catch (error) {
+    if (generation !== usageGeneration) return;
+    const messages = {
+      401: "账号登录已过期或管理员 Token 不正确，请重新验证。",
+      403: "仅指定账号可在同一站点绑定此浏览器。",
+      503: "管理员免密登录尚未在服务器启用。",
+    };
+    elements.adminUsageError.textContent = messages[error.status] || "绑定失败，请检查网络及浏览器的 Cookie 设置。";
+  } finally {
+    elements.adminUsageConnect.disabled = false;
+    elements.adminUsageConnect.querySelector("span").textContent = "连接实时数据";
   }
-  elements.adminUsageToken.value = "";
-  elements.adminUsageAuth.classList.add("hidden");
-  elements.adminUsageContent.classList.remove("hidden");
-  startAdminUsagePolling(false);
 });
 elements.adminUsageRefresh.addEventListener("click", refreshAdminUsage);
 elements.adminUsageLock.addEventListener("click", lockAdminUsage);
@@ -6288,10 +6404,7 @@ setupRotaryCompasses();
   updateNetwork();
   await loadMusicPreferences();
   const initialParams = new URLSearchParams(window.location.search);
-  if (initialParams.get("admin") === "usage") {
-    elements.adminUsageLauncher.classList.remove("hidden");
-    window.setTimeout(openAdminUsage, 80);
-  }
+  if (state.usageRequested) elements.adminUsageLauncher.classList.remove("hidden");
   if (initialParams.get("start") === "register") openRegistrationFromLink();
   state.token = await storage.get(STORAGE_KEYS.token);
   // Stored workspace/product history never participates in startup routing.
@@ -6303,14 +6416,30 @@ setupRotaryCompasses();
   if (Capacitor.isNativePlatform() && !configuredApiBase) {
     elements.authError.textContent = "移动端构建尚未配置正式 HTTPS API 地址。";
   }
+  retryDeviceRevocation();
+  if (!state.token && ownerDevice.hint() === "trusted" && initialParams.get("start") !== "register") {
+    elements.authSubmit.disabled = true;
+    elements.authSubmit.querySelector("span").textContent = "正在验证此浏览器…";
+    try {
+      await resumeOwner();
+    } catch (error) {
+      elements.authError.textContent = [401, 403].includes(error.status)
+        ? "此浏览器的信任已失效，请重新登录。"
+        : "暂时无法自动登录，请刷新重试或手动登录。";
+    } finally {
+      elements.authSubmit.disabled = false;
+      elements.authSubmit.querySelector("span").textContent = state.authMode === "register" ? "同意并创建账号" : "登录";
+    }
+  }
   if (!state.token) {
+    if (state.usageRequested) openAdminUsage();
     queuedProductLaunch = null;
     await storage.remove(STORAGE_KEYS.pendingProduct);
     await storage.remove(STORAGE_KEYS.activeProduct);
     return;
   }
   try {
-    state.user = await api("/auth/me");
+    if (!state.ownerUsage) state.user = await api("/auth/me");
     await enterApp();
   } catch (_) { await logout(false); }
 })();

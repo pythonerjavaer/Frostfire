@@ -20,7 +20,7 @@ def verify_password(password: str, password_digest: str) -> bool:
     return password_hash.verify(password, password_digest)
 
 
-def create_access_token(user_id: int, username: str) -> str:
+def create_access_token(user_id: int, username: str, *, device_tag: str | None = None) -> str:
     now = datetime.now(timezone.utc)
     payload = {
         "sub": str(user_id),
@@ -28,6 +28,8 @@ def create_access_token(user_id: int, username: str) -> str:
         "iat": now,
         "exp": now + timedelta(hours=TOKEN_TTL_HOURS),
     }
+    if device_tag:
+        payload["owner_device"] = device_tag
     return jwt.encode(payload, settings.jwt_secret, algorithm=ALGORITHM)
 
 

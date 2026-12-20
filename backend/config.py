@@ -66,6 +66,15 @@ class Settings:
     graphdb_repository: str = "frostfire-acquisitions"
     graphdb_username: str = field(default="", repr=False)
     graphdb_password: str = field(default="", repr=False)
+    owner_id: int | None = None
+
+
+def _owner_id() -> int | None:
+    raw = os.getenv("FROSTFIRE_OWNER_ID", "").strip()
+    if not raw.isascii() or not raw.isdecimal() or len(raw) > 19:
+        return None
+    value = int(raw)
+    return value if 0 < value < 2**63 else None
 
 
 def load_settings() -> Settings:
@@ -207,6 +216,7 @@ def load_settings() -> Settings:
             ),
         ),
         admin_dashboard_token=os.getenv("ADMIN_DASHBOARD_TOKEN", "").strip(),
+        owner_id=_owner_id(),
         future_radar_enabled=os.getenv(
             "FUTURE_RADAR_ENABLED", "true"
         ).strip().lower() in {"1", "true", "yes", "on"},

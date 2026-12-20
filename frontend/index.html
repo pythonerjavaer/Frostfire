@@ -820,6 +820,11 @@
         <form id="admin-usage-auth" class="admin-usage-auth">
           <label class="field"><span>管理员 Token</span><input id="admin-usage-token" type="password" autocomplete="off" spellcheck="false" placeholder="仅保存在当前页面内存" required /></label>
           <button id="admin-usage-connect" class="primary-button" type="submit"><span>连接实时数据</span><b>→</b></button>
+          <label id="owner-device-option" class="owner-device-option hidden">
+            <input type="checkbox" id="owner-device-trust" autocomplete="off" />
+            <span>信任此私人浏览器 7 天<small>允许此浏览器自动进入当前账号的工作区并查看使用概览。仅限本人设备。锁定概览或退出账号即取消信任。</small></span>
+          </label>
+          <p id="owner-device-signin" class="owner-device-signin hidden">需要免密进入工作区？先关闭概览并登录本人账号，再打开「使用概览」绑定此浏览器。</p>
           <p id="admin-usage-error" class="form-error" role="alert"></p>
         </form>
         <div id="admin-usage-content" class="admin-usage-content hidden">
